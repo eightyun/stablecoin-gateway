@@ -186,6 +186,8 @@ go run ./cmd/gateway-wallet-snapshot
 
 The migration backfills existing deposit addresses as `deposit` custody wallets, and new deposit addresses are registered atomically. The command checks the custody-ledger and in-flight checkpoint before and after chain reads and again while saving; it fails safely if that checkpoint changes. In-flight payouts and sweeps are persisted as immutable snapshot evidence instead of blocking continuous reconciliation. The command never adjusts balances automatically.
 
+Snapshot reads use at most three rounds. Each round tries the configured fallback nodes before backing off after transient failures such as EOF, timeouts, or retryable HTTP statuses. The original `GATEWAY_WALLET_SNAPSHOT_TIMEOUT` budget (five minutes by default) still applies. Authentication, certificate, and data errors do not trigger another round. A `Retry-After` header preserves fallback within the current round but prevents additional rounds, leaving the next attempt to the outer scheduler rather than ignoring the server's waiting period. Persistent failures return an error without saving a partial snapshot or proceeding to reconciliation. Finalized-head and ledger-checkpoint validation remain unchanged. Other node clients still default to one round, and broadcasting is unchanged.
+
 Create sweep plans from the latest finalized snapshot:
 
 ```bash

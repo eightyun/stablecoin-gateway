@@ -49,7 +49,7 @@ func run(ctx context.Context) error {
 	}
 	reader, err := nodehttp.New(nodehttp.Config{
 		BaseURL: cfg.SolidityNodeURL, Network: asset.Network,
-		APIKey: cfg.NodeAPIKey, MaxResponseBytes: cfg.NodeMaxResponseBytes,
+		APIKey: cfg.NodeAPIKey, MaxResponseBytes: cfg.NodeMaxResponseBytes, ReadAttempts: 3,
 	}, nil)
 	if err != nil {
 		return err

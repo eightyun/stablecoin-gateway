@@ -11,11 +11,14 @@ import (
 	"io"
 	"math"
 	"math/big"
+	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -28,10 +31,11 @@ const (
 )
 
 var (
-	ErrInvalidConfig    = errors.New("TRON 节点配置无效")
-	ErrInvalidHeight    = errors.New("TRON 区块高度超出节点接口范围")
-	ErrInvalidResponse  = errors.New("TRON 节点响应无效")
-	ErrResponseTooLarge = errors.New("TRON 节点响应超过大小限制")
+	ErrInvalidConfig     = errors.New("TRON 节点配置无效")
+	ErrInvalidHeight     = errors.New("TRON 区块高度超出节点接口范围")
+	ErrInvalidResponse   = errors.New("TRON 节点响应无效")
+	ErrResponseTooLarge  = errors.New("TRON 节点响应超过大小限制")
+	errReadRetryDeferred = errors.New("节点要求延后重试，交由外层调度")
 )
 
 // Config 是 TRON HTTP 连接配置。BaseURL 可按优先级提供逗号分隔的同网络端点。
@@ -43,6 +47,8 @@ type Config struct {
 	APIKey           string
 	MaxResponseBytes int64
 	Observer         Observer
+	// ReadAttempts 是只读请求遍历节点池的总轮数；零值为 1，最多 3 轮。
+	ReadAttempts int
 }
 
 // Client 读取 TRON FullNode 或 SolidityNode HTTP 接口。
@@ -54,6 +60,7 @@ type Client struct {
 	maxResponseBytes int64
 	httpClient       *http.Client
 	observer         Observer
+	readAttempts     int
 	preferred        atomic.Uint32
 	selectionMu      sync.Mutex
 }
@@ -78,8 +85,12 @@ var _ tron.TokenBalanceReader = (*Client)(nil)
 // New 创建 SolidityNode HTTP 客户端。nil HTTP 客户端使用带超时的标准客户端。
 func New(config Config, httpClient *http.Client) (*Client, error) {
 	baseURLs, err := parseBaseURLs(config.BaseURL)
-	if err != nil || strings.TrimSpace(config.Network) == "" || config.MaxResponseBytes < 0 {
+	if err != nil || strings.TrimSpace(config.Network) == "" || config.MaxResponseBytes < 0 || config.ReadAttempts < 0 || config.ReadAttempts > 3 {
 		return nil, ErrInvalidConfig
+	}
+	readAttempts := config.ReadAttempts
+	if readAttempts == 0 {
+		readAttempts = 1
 	}
 	trackedContract := strings.TrimSpace(config.TrackedContract)
 	if trackedContract != "" {
@@ -110,6 +121,7 @@ func New(config Config, httpClient *http.Client) (*Client, error) {
 		maxResponseBytes: maxResponseBytes,
 		httpClient:       httpClient,
 		observer:         observer,
+		readAttempts:     readAttempts,
 	}, nil
 }
 
@@ -549,37 +561,82 @@ func (client *Client) parseTransfers(transactionID string, logs []wireLog) ([]tr
 }
 
 func (client *Client) post(ctx context.Context, endpoint string, payload, output any) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	body, err := json.Marshal(payload)
 	if err != nil {
 		return fmt.Errorf("编码 TRON 节点请求: %w", err)
 	}
-	start := int(client.preferred.Load()) % len(client.baseURLs)
-	failures := make([]error, 0, len(client.baseURLs))
-	for offset := range client.baseURLs {
-		index := (start + offset) % len(client.baseURLs)
-		responseBody, retryable, reason, requestErr := client.postToEndpoint(
-			ctx, client.baseURLs[index], endpoint, body,
-		)
-		if requestErr == nil {
-			if unmarshalErr := json.Unmarshal(responseBody, output); unmarshalErr == nil {
-				client.selectPreferred(index)
-				return nil
-			} else {
-				requestErr = fmt.Errorf("解析 TRON 节点响应: %w", errors.Join(ErrInvalidResponse, unmarshalErr))
-				retryable = false
-				reason = FailureResponseInvalid
+	failures := make([]error, 0, len(client.baseURLs)*client.readAttempts)
+	for attempt := 0; attempt < client.readAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return errors.Join(err, errors.Join(failures...))
+		}
+		start := int(client.preferred.Load()) % len(client.baseURLs)
+		repeatable := true
+		for offset := range client.baseURLs {
+			index := (start + offset) % len(client.baseURLs)
+			responseBody, retryable, reason, requestErr := client.postToEndpoint(
+				ctx, client.baseURLs[index], endpoint, body,
+			)
+			if requestErr == nil {
+				if unmarshalErr := json.Unmarshal(responseBody, output); unmarshalErr == nil {
+					client.selectPreferred(index)
+					return nil
+				} else {
+					requestErr = fmt.Errorf("解析 TRON 节点响应: %w", errors.Join(ErrInvalidResponse, unmarshalErr))
+					retryable = false
+					reason = FailureResponseInvalid
+				}
 			}
+			if reason != "" {
+				client.observer.Failed(OperationRead, index, reason)
+			}
+			failures = append(failures, fmt.Errorf("TRON 节点端点 %d: %w", index+1, requestErr))
+			if err := ctx.Err(); err != nil {
+				return errors.Join(err, failures[len(failures)-1])
+			}
+			if !retryable {
+				return failures[len(failures)-1]
+			}
+			repeatable = repeatable && repeatableReadFailure(reason, requestErr)
 		}
-		if reason != "" {
-			client.observer.Failed(OperationRead, index, reason)
+		if !repeatable || attempt+1 == client.readAttempts {
+			break
 		}
-		failures = append(failures, fmt.Errorf("TRON 节点端点 %d: %w", index+1, requestErr))
-		if !retryable || ctx.Err() != nil {
-			return failures[len(failures)-1]
+		// 只在整轮节点均遇到瞬态故障后退避；不改变广播、签名或业务校验语义。
+		delay := 250 * time.Millisecond << attempt
+		timer := time.NewTimer(delay/2 + time.Duration(rand.Int64N(int64(delay/2))))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return fmt.Errorf("等待 TRON 只读重试: %w", errors.Join(ctx.Err(), errors.Join(failures...)))
+		case <-timer.C:
 		}
 	}
 	client.observer.Exhausted(OperationRead)
 	return fmt.Errorf("所有 TRON 节点端点均不可用: %w", errors.Join(failures...))
+}
+
+func repeatableReadFailure(reason string, err error) bool {
+	if reason == FailureHTTPRetryable {
+		return !errors.Is(err, errReadRetryDeferred)
+	}
+	if reason != FailureTransport && reason != FailureResponseRead {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNABORTED) ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	var networkError net.Error
+	if errors.As(err, &networkError) && networkError.Timeout() {
+		return true
+	}
+	var dnsError *net.DNSError
+	return errors.As(err, &dnsError) && dnsError.IsTemporary
 }
 
 func (client *Client) selectPreferred(index int) {
@@ -634,8 +691,12 @@ func (client *Client) postToEndpoint(
 		if retryable {
 			reason = FailureHTTPRetryable
 		}
-		return nil, retryable, reason,
-			fmt.Errorf("TRON 节点 HTTP 状态 %d: %w", response.StatusCode, ErrInvalidResponse)
+		requestErr := fmt.Errorf("TRON 节点 HTTP 状态 %d: %w", response.StatusCode, ErrInvalidResponse)
+		// 保留本轮的备用节点切换，但不通过短退避抢跑服务端要求的等待窗口。
+		if client.readAttempts > 1 && retryable && strings.TrimSpace(response.Header.Get("Retry-After")) != "" {
+			requestErr = errors.Join(requestErr, errReadRetryDeferred)
+		}
+		return nil, retryable, reason, requestErr
 	}
 	var nodeError struct {
 		Error string `json:"Error"`
