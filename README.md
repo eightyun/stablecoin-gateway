@@ -154,7 +154,7 @@ systemctl list-timers 'stablecoin-gateway-controls@*'
 
 要求：
 
-- Go 1.23 或更高版本
+- Go 1.26 或更高版本（CI 和发布打包使用 1.26.x）
 - PostgreSQL
 
 生成 API Secret 的加密主密钥并配置 API：

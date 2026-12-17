@@ -154,7 +154,7 @@ For maintenance, first `systemctl disable --now stablecoin-gateway-controls@usdt
 
 Requirements:
 
-- Go 1.23 or newer
+- Go 1.26 or newer (CI and release packaging use 1.26.x)
 - PostgreSQL
 
 Generate an API-secret encryption key and start the API:

@@ -1,6 +1,6 @@
 module github.com/eightyun/stablecoin-gateway
 
-go 1.23.0
+go 1.26.0
 
 require (
 	github.com/aws/aws-sdk-go-v2/config v1.31.21
